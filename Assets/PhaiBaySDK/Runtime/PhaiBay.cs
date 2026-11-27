@@ -21,7 +21,7 @@ using UnityEngine;
 /// </summary>
 public static partial class Analytics
 {
-    public const string SdkVersion = "unity-0.1.4";
+    public const string SdkVersion = "unity-0.1.5";
 
     // limits (same as the server)
     const int MaxParams = 25;
@@ -209,6 +209,10 @@ public static partial class Analytics
 
     /// <summary>Upload queued events now.</summary>
     public static void Flush() => PhaiBayRunner.RequestFlush();
+
+    /// <summary>Save queued events to disk now (e.g. right after logging in OnApplicationPause). Normally not needed:
+    /// events logged while the app is in the background are saved automatically.</summary>
+    public static void Persist() => PhaiBayRunner.PersistNow();
 
     /// <summary>Clears ids and user properties (e.g. GDPR "delete my data" on device).</summary>
     public static void ResetAnalyticsData()

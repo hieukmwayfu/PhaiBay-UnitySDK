@@ -27,6 +27,8 @@ internal sealed class PhaiBayRunner : MonoBehaviour
     static PhaiBayRunner _instance;
     static volatile bool _flushRequested;
     static volatile bool _queueNeedsPersist;
+    // true while the app is in the background: Update does not run, so new events are saved right away.
+    static volatile bool _inBackground;
 
     const float MinBackoff = 5f, MaxBackoff = 300f;
     const float PersistEvery = 10f; // seconds between background saves of a changed queue
@@ -56,6 +58,7 @@ internal sealed class PhaiBayRunner : MonoBehaviour
         _instance = null;
         _flushRequested = false;
         _queueNeedsPersist = false;
+        _inBackground = false;
         _queuePath = null;
         lock (FileLock) _writtenVersion = -1;
         Analytics.ResetForPlayMode();
@@ -79,7 +82,21 @@ internal sealed class PhaiBayRunner : MonoBehaviour
     internal static void RequestFlush() => _flushRequested = true;
     // LogEvent is allowed from worker threads. Defer the snapshot/file work to Update,
     // but start it on the very next frame instead of waiting for the periodic checkpoint.
-    internal static void NotifyEnqueued() => _queueNeedsPersist = true;
+    // In the background (e.g. an event logged from OnApplicationPause after ours already saved the queue)
+    // there is no next frame before a possible kill, so save synchronously now.
+    internal static void NotifyEnqueued()
+    {
+        _queueNeedsPersist = true;
+        if (_inBackground) PersistNow();
+    }
+
+    /// <summary>Save the queue (and pending batch) to disk now. Safe to call from any thread.</summary>
+    internal static void PersistNow()
+    {
+        var runner = _instance;
+        if (runner == null || QueuePath == null) return;
+        runner.PersistQueue();
+    }
 
     internal static void DeletePersistedQueue()
     {
@@ -156,12 +173,14 @@ internal sealed class PhaiBayRunner : MonoBehaviour
         if (!Analytics.Initialized) return;
         if (paused)
         {
+            _inBackground = true;
             _backgroundAt = DateTime.UtcNow;
             PersistQueue();
             if (!_sending) StartCoroutine(Send()); // best effort before the OS suspends us
         }
         else
         {
+            _inBackground = false;
             if (_backgroundAt != DateTime.MinValue &&
                 (DateTime.UtcNow - _backgroundAt).TotalSeconds >= Analytics.Settings.sessionTimeoutSeconds)
                 Analytics.StartSession();
@@ -311,7 +330,9 @@ internal sealed class PhaiBayRunner : MonoBehaviour
     {
         var snap = Analytics.Snapshot(out int version);
         _persistedVersion = version;
-        return WriteQueueFile(snap, ++_snapshotSequence, _pendingBatchId, _pendingBatch);
+        string batchId = _pendingBatchId;
+        List<string> batch = _pendingBatch != null ? new List<string>(_pendingBatch) : null;
+        return WriteQueueFile(snap, System.Threading.Interlocked.Increment(ref _snapshotSequence), batchId, batch);
     }
 
     /// <summary>Snapshot on the main thread, write the file on a worker thread (no frame hitch).</summary>
@@ -321,7 +342,7 @@ internal sealed class PhaiBayRunner : MonoBehaviour
         _persistedVersion = version;
         string batchId = _pendingBatchId;
         List<string> batch = _pendingBatch != null ? new List<string>(_pendingBatch) : null;
-        int sequence = ++_snapshotSequence;
+        int sequence = System.Threading.Interlocked.Increment(ref _snapshotSequence);
         System.Threading.ThreadPool.QueueUserWorkItem(_ => WriteQueueFile(snap, sequence, batchId, batch));
     }
 
