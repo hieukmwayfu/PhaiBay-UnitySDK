@@ -40,6 +40,7 @@ internal sealed class PhaiBayRunner : MonoBehaviour
     bool _sending;
     List<string> _pendingBatch; // failed batch kept with the same batch_id so the server can dedupe the retry
     string _pendingBatchId;
+    int _snapshotSequence;
 
     DateTime _backgroundAt = DateTime.MinValue;
     float _sincePersist;
@@ -82,6 +83,11 @@ internal sealed class PhaiBayRunner : MonoBehaviour
 
     internal static void DeletePersistedQueue()
     {
+        if (_instance != null)
+        {
+            _instance._pendingBatch = null;
+            _instance._pendingBatchId = null;
+        }
         lock (FileLock)
         {
             try { if (File.Exists(QueuePath)) File.Delete(QueuePath); } catch (Exception) { }
@@ -135,7 +141,7 @@ internal sealed class PhaiBayRunner : MonoBehaviour
 
         if (_sending || Time.realtimeSinceStartup < _nextAllowedSend) return;
         var s = Analytics.Settings;
-        int count = Analytics.QueueCount;
+        int count = Analytics.QueueCount + (_pendingBatch != null ? _pendingBatch.Count : 0);
         if (count == 0) { _flushRequested = false; return; }
         if (_flushRequested || count >= s.flushAtCount || _sinceFlush >= s.flushIntervalSeconds)
         {
@@ -181,19 +187,26 @@ internal sealed class PhaiBayRunner : MonoBehaviour
         {
             List<string> batch;
             string batchId;
-            var head = Analytics.PeekBatch(1);
-            if (_pendingBatch != null && head.Count > 0 && ReferenceEquals(head[0], _pendingBatch[0]))
+            if (_pendingBatch != null)
             {
                 batch = _pendingBatch;
                 batchId = _pendingBatchId;
+
             }
             else
             {
                 batch = Analytics.PeekBatch(Analytics.Settings.maxBatchSize);
                 batchId = Guid.NewGuid().ToString("N");
+                if (batch.Count == 0) yield break;
+                _pendingBatch = batch;
+                _pendingBatchId = batchId;
+                Analytics.RemoveSent(batch); // pending batch now owns these events
+
             }
             if (batch.Count == 0) yield break;
 
+            // Save identity and immutable contents BEFORE any request can reach the server.
+            if (!PersistQueue()) yield break;
             var sb = new StringBuilder(batch.Count * 160 + 512);
             sb.Append("{\"batch_id\":\"").Append(batchId).Append("\",\"sent_at\":")
               .Append(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture))
@@ -229,8 +242,10 @@ internal sealed class PhaiBayRunner : MonoBehaviour
 
                 if (!netError && code >= 200 && code < 300)
                 {
-                    Analytics.RemoveSent(batch);
+
                     _pendingBatch = null;
+                    _pendingBatchId = null;
+                    PersistQueue();
                     _backoff = MinBackoff;
                     Analytics.SetUploadStatus(dry
                         ? "TEST OK " + code + ": " + batch.Count + " events valid (dry run, not stored)"
@@ -243,13 +258,16 @@ internal sealed class PhaiBayRunner : MonoBehaviour
                     // malformed / too large: retrying won't help, drop it so the queue keeps moving
                     Analytics.SetUploadStatus("Rejected " + code + ": " + req.downloadHandler.text);
                     Analytics.Warn("server rejected batch (" + code + "): " + req.downloadHandler.text + " - dropped " + batch.Count + " events");
-                    Analytics.RemoveSent(batch);
+
                     _pendingBatch = null;
+                    _pendingBatchId = null;
+                    PersistQueue();
                 }
                 else
                 {
                     _pendingBatch = batch;
                     _pendingBatchId = batchId;
+
                     float wait = _backoff;
                     var ra = req.GetResponseHeader("Retry-After");
                     if (!string.IsNullOrEmpty(ra) && float.TryParse(ra, NumberStyles.Float, CultureInfo.InvariantCulture, out var raSec))
@@ -262,7 +280,7 @@ internal sealed class PhaiBayRunner : MonoBehaviour
                     Analytics.SetUploadStatus((netError ? "Network error: " + req.error : "HTTP " + code + ": " + req.downloadHandler.text)
                         + " (retry in " + wait.ToString("0") + "s)");
                     _nextAllowedSend = Time.realtimeSinceStartup + wait;
-                    PersistQueueAsync(); // keep the unsent batch safe while we wait
+                    PersistQueue(); // persist exact uncertain batch and id before retry
                     _backoff = Mathf.Min(_backoff * 2f, MaxBackoff);
                     Analytics.Log("upload failed (" + code + " " + req.error + "), retry in " + wait.ToString("0") + "s");
                 }
@@ -289,11 +307,11 @@ internal sealed class PhaiBayRunner : MonoBehaviour
     }
 
     /// <summary>Synchronous save (pause / quit: the OS may kill the process right after).</summary>
-    void PersistQueue()
+    bool PersistQueue()
     {
         var snap = Analytics.Snapshot(out int version);
         _persistedVersion = version;
-        WriteQueueFile(snap, version);
+        return WriteQueueFile(snap, ++_snapshotSequence, _pendingBatchId, _pendingBatch);
     }
 
     /// <summary>Snapshot on the main thread, write the file on a worker thread (no frame hitch).</summary>
@@ -301,17 +319,20 @@ internal sealed class PhaiBayRunner : MonoBehaviour
     {
         var snap = Analytics.Snapshot(out int version);
         _persistedVersion = version;
-        System.Threading.ThreadPool.QueueUserWorkItem(_ => WriteQueueFile(snap, version));
+        string batchId = _pendingBatchId;
+        List<string> batch = _pendingBatch != null ? new List<string>(_pendingBatch) : null;
+        int sequence = ++_snapshotSequence;
+        System.Threading.ThreadPool.QueueUserWorkItem(_ => WriteQueueFile(snap, sequence, batchId, batch));
     }
 
-    static void WriteQueueFile(List<string> snap, int version)
+    static bool WriteQueueFile(List<string> snap, int version, string batchId, List<string> batch)
     {
         lock (FileLock)
         {
-            if (version <= _writtenVersion) return; // a newer snapshot was already written
+            if (version <= _writtenVersion) return true; // a newer snapshot was already written
             try
             {
-                if (snap.Count == 0)
+                if (snap.Count == 0 && (batch == null || batch.Count == 0))
                 {
                     if (File.Exists(QueuePath)) File.Delete(QueuePath);
                     var backup = QueuePath + ".bak";
@@ -322,7 +343,10 @@ internal sealed class PhaiBayRunner : MonoBehaviour
                     // write + replace: a crash mid-write never corrupts the saved queue
                     var tmp = QueuePath + ".tmp";
                     var backup = QueuePath + ".bak";
-                    File.WriteAllLines(tmp, snap.ToArray(), new UTF8Encoding(false));
+                    var lines = new List<string> { "#PBQ2", "#BATCH=" + (batchId ?? ""), "#COUNT=" + (batch != null ? batch.Count : 0) };
+                    if (batch != null) lines.AddRange(batch);
+                    lines.AddRange(snap);
+                    File.WriteAllLines(tmp, lines.ToArray(), new UTF8Encoding(false));
                     // Keep a recoverable copy across replacement; deleting the old file first
                     // creates a crash window in which neither snapshot exists.
                     if (File.Exists(backup)) File.Delete(backup);
@@ -331,12 +355,13 @@ internal sealed class PhaiBayRunner : MonoBehaviour
                     if (File.Exists(backup)) File.Delete(backup);
                 }
                 _writtenVersion = version;
+                return true;
             }
-            catch (Exception e) { Analytics.Warn("persist queue failed: " + e.Message); }
+            catch (Exception e) { Analytics.Warn("persist queue failed: " + e.Message); return false; }
         }
     }
 
-    static void RestoreQueue()
+    void RestoreQueue()
     {
         try
         {
@@ -345,8 +370,21 @@ internal sealed class PhaiBayRunner : MonoBehaviour
             if (source == null) return;
             var lines = File.ReadAllLines(source, Encoding.UTF8);
             var list = new List<string>(lines.Length);
+            string batchId = null;
+            int batchCount = 0;
             foreach (var l in lines)
+            {
+                if (l == "#PBQ2") continue;
+                if (l.StartsWith("#BATCH=")) { batchId = l.Substring(7); continue; }
+                if (l.StartsWith("#COUNT=")) { int.TryParse(l.Substring(7), out batchCount); continue; }
                 if (l.Length > 2 && l[0] == '{' && l[l.Length - 1] == '}') list.Add(l);
+            }
+            if (!string.IsNullOrEmpty(batchId) && batchCount > 0 && list.Count >= batchCount)
+            {
+                _pendingBatchId = batchId;
+                _pendingBatch = list.GetRange(0, batchCount);
+                list.RemoveRange(0, batchCount);
+            }
             Analytics.PrependRestored(list);
             // Leave the durable snapshot in place until a newer snapshot has been written.
             // If the app is killed before the first Update, the next launch can still restore it.
